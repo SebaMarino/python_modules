@@ -801,20 +801,23 @@ def promote_spacerdi_to_float64(wdb):
         wdb.set_crop(list(wdb.cropped_shape))
 
 
-def correct_row_offsets(wdb, est_mask=None, r_core=0.5, niter=4, nmin=20, verbose=True):
+def correct_row_offsets(wdb, optzones=None, est_mask=None, r_core=0.5, niter=4, nmin=20, verbose=True):
     """
     Removes horizontal stripes (an additive offset per detector row) from the science frames of a winnie SpaceRDI
-    object, modifying wdb._imcube_sci in place. Returns the total offset subtracted from each row.
+    object, modifying the full (uncropped) frames wdb._imcube_sci in place, so the correction also holds if the data
+    are uncropped later. Returns the total offset subtracted from each row.
 
     The stripes are probably left by spaceKLIP's 1/f correction (subtract_1overf), whose row model is noisy and
     biased in the rows that cross the star, so errors in it are additive per row.
 
-    Each iteration runs RDI in the detector frame (no derotation) with the current zones and settings, takes the
-    median of the residuals in each row over the pixels of est_mask, and subtracts it from the science frames. The
-    RDI fit absorbs part of the stripes, so each pass recovers what the fit absorbed in the previous one; the rms of
-    the new offsets drops by ~5-10x per iteration.
+    Each iteration runs RDI in the detector frame (no derotation) on the full frame, takes the median of the
+    residuals in each row over the pixels of est_mask, and subtracts it from the science frames. The RDI fit absorbs
+    part of the stripes, so each pass recovers what the fit absorbed in the previous one; the rms of the new offsets
+    drops by ~5-10x per iteration.
 
-    Call it after setting the optimization zone (wdb.set_zones(...)) and the RDI settings (e.g. wdb.rdi_presets()).
+    The data are uncropped while the offsets are measured; afterwards the crop, the zones and the RDI settings that
+    were set before the call are restored, and winnie's reference cache is rebuilt for them (so forward-model RDI
+    runs, which reuse the cache, stay consistent). Call it after wdb.rdi_presets() (or the settings to use).
     The original frames can be restored with: wdb._imcube_sci = sci_orig; then refresh with wdb.set_crop(...)
     (see promote_spacerdi_to_float64).
 
@@ -822,9 +825,14 @@ def correct_row_offsets(wdb, est_mask=None, r_core=0.5, niter=4, nmin=20, verbos
     ----------
     wdb : winnie.SpaceRDI
         The SpaceRDI object; wdb._imcube_sci is modified in place.
-    est_mask : 2D bool array or None
-        Pixels used to measure the row medians, in the same frame as the RDI residuals. If None, the union of
-        wdb.optzones is used, excluding pixels closer than r_core to the star.
+    optzones : 3D bool array (nzones, ny, nx) or None
+        Full-frame optimization zone(s) used for the RDI fit while measuring the offsets; the current zones are
+        restored afterwards. They should exclude the disc and any sources (e.g. disc annulus and companions masked),
+        since by default the offsets are also measured in them. If None, the current zones (wdb._optzones) are used.
+    est_mask : 2D bool array (ny, nx) or None
+        Full-frame mask of the pixels used to measure the row medians. If None, the union of the optimization zones
+        used for the fit, excluding pixels closer than r_core to the star. It must cover the rows to correct and must
+        exclude the disc: the offsets are the medians of the RDI residuals, which include the disc flux.
     r_core : float
         Radius (arcsec) around the star excluded from the default est_mask (noisy coronagraph core).
         Ignored if est_mask is given.
@@ -838,40 +846,62 @@ def correct_row_offsets(wdb, est_mask=None, r_core=0.5, niter=4, nmin=20, verbos
 
     Returns
     -------
-    total : 1D array (ny)
-        Total offset subtracted from each row (the same for all science frames).
+    total : 1D array
+        Total offset subtracted from each row of the full frames (the same for all science frames).
 
     Caveat: a large-scale gradient in the residuals (e.g. light from a companion outside the field) is also
     partly absorbed as row offsets when est_mask covers only part of some rows.
     """
-    if est_mask is None:
-        r_as = dist_to_pt(wdb.c_star, wdb.nx, wdb.ny) * wdb.pxscale.to(u.arcsec/u.pixel).value
-        est_mask = np.any(wdb.optzones, axis=0) & (r_as > r_core)
-    est_mask = np.asarray(est_mask, dtype=bool)
-    if est_mask.shape != wdb._imcube_sci.shape[-2:]:
-        raise ValueError(f'est_mask shape {est_mask.shape} does not match the science frames '
-                         f'{wdb._imcube_sci.shape[-2:]}; correct_row_offsets does not support cropped data.')
+    # state to restore afterwards
+    cropped_shape = (None if wdb.cropped_shape is None else list(wdb.cropped_shape))
+    crop_indices = (None if cropped_shape is None else list(wdb._crop_indices))
+    zones_orig = (wdb._optzones.copy(), wdb._subzones.copy())
 
-    sci_orig = wdb._imcube_sci.copy()
-    total = np.zeros(sci_orig.shape[-2])
-    for it in range(niter):
-        reduc = wdb.run_rdi(save_products=False, derotate=False, correct_distortion=False)
-        res = np.nanmean(reduc.rolls, axis=0)  # mean over rolls; a single science exposure for our data
-        if res.shape != est_mask.shape:
-            raise ValueError(f'RDI residuals have shape {res.shape}, est_mask {est_mask.shape}.')
-        off = np.zeros_like(total)
-        for i, (row, m) in enumerate(zip(res, est_mask)):
-            good = m & np.isfinite(row)
-            if good.sum() >= nmin:
-                off[i] = np.median(row[good])
-        if verbose:
-            print(f'correct_row_offsets iter {it}: rms of row offsets = {np.std(off[off != 0]):.4g}')
-        total += off
-        wdb._imcube_sci = sci_orig - total[None, :, None]
-        if wdb.cropped_shape is None:
-            wdb.set_crop()
-        else:
-            wdb.set_crop(list(wdb.cropped_shape))
+    full_shape = wdb._imcube_sci.shape[-2:]
+    try:
+        wdb.set_crop()  # measure on the full frame
+        if optzones is not None:
+            optzones = np.asarray(optzones, dtype=bool)
+            if optzones.ndim == 2:
+                optzones = optzones[None]
+            if optzones.shape[-2:] != full_shape:
+                raise ValueError(f'optzones must be full frame {full_shape}, got {optzones.shape[-2:]}.')
+            wdb.set_zones(optzones, wdb._subzones.reshape(-1, *full_shape))
+
+        if est_mask is None:
+            r_as = dist_to_pt(wdb.c_star, wdb.nx, wdb.ny) * wdb.pxscale.to(u.arcsec/u.pixel).value
+            est_mask = np.any(np.reshape(wdb.optzones, (-1, *full_shape)), axis=0) & (r_as > r_core)
+        est_mask = np.asarray(est_mask, dtype=bool)
+        if est_mask.shape != full_shape:
+            raise ValueError(f'est_mask must be full frame {full_shape}, got {est_mask.shape}.')
+
+        sci_orig = wdb._imcube_sci.copy()
+        total = np.zeros(full_shape[0])
+        for it in range(niter):
+            reduc = wdb.run_rdi(save_products=False, derotate=False, correct_distortion=False)
+            res = np.nanmean(reduc.rolls, axis=0)  # mean over rolls; a single science exposure for our data
+            off = np.zeros(full_shape[0])
+            for i, (row, m) in enumerate(zip(res, est_mask)):
+                good = m & np.isfinite(row)
+                if good.sum() >= nmin:
+                    off[i] = np.median(row[good])
+            if verbose:
+                print(f'correct_row_offsets iter {it}: rms of row offsets = {np.std(off[off != 0]):.4g}, '
+                      f'rows corrected = {np.sum(off != 0)}')
+            total += off
+            wdb._imcube_sci = sci_orig - total[None, :, None]
+            wdb.set_crop()  # refresh the views of the (uncropped) data
+    finally:
+        # restore the zones, the crop and the reference cache that were set before the call
+        wdb.set_crop()
+        if optzones is not None:
+            wdb.set_zones(*[np.reshape(z, (-1, *full_shape)) for z in zones_orig])
+        if cropped_shape is not None:
+            wdb.set_crop(cropped_shape)
+            if list(wdb._crop_indices) != crop_indices:
+                print(f'Warning: crop indices changed from {crop_indices} to {list(wdb._crop_indices)}; '
+                      f'call wdb.set_crop(...) again as in your notebook.')
+        wdb._build_reference_cache(**wdb.rdi_settings)
     return total
 
 
