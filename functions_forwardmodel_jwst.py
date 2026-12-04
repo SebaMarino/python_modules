@@ -801,6 +801,80 @@ def promote_spacerdi_to_float64(wdb):
         wdb.set_crop(list(wdb.cropped_shape))
 
 
+def correct_row_offsets(wdb, est_mask=None, r_core=0.5, niter=4, nmin=20, verbose=True):
+    """
+    Removes horizontal stripes (an additive offset per detector row) from the science frames of a winnie SpaceRDI
+    object, modifying wdb._imcube_sci in place. Returns the total offset subtracted from each row.
+
+    The stripes are probably left by spaceKLIP's 1/f correction (subtract_1overf), whose row model is noisy and
+    biased in the rows that cross the star, so errors in it are additive per row.
+
+    Each iteration runs RDI in the detector frame (no derotation) with the current zones and settings, takes the
+    median of the residuals in each row over the pixels of est_mask, and subtracts it from the science frames. The
+    RDI fit absorbs part of the stripes, so each pass recovers what the fit absorbed in the previous one; the rms of
+    the new offsets drops by ~5-10x per iteration.
+
+    Call it after setting the optimization zone (wdb.set_zones(...)) and the RDI settings (e.g. wdb.rdi_presets()).
+    The original frames can be restored with: wdb._imcube_sci = sci_orig; then refresh with wdb.set_crop(...)
+    (see promote_spacerdi_to_float64).
+
+    Parameters
+    ----------
+    wdb : winnie.SpaceRDI
+        The SpaceRDI object; wdb._imcube_sci is modified in place.
+    est_mask : 2D bool array or None
+        Pixels used to measure the row medians, in the same frame as the RDI residuals. If None, the union of
+        wdb.optzones is used, excluding pixels closer than r_core to the star.
+    r_core : float
+        Radius (arcsec) around the star excluded from the default est_mask (noisy coronagraph core).
+        Ignored if est_mask is given.
+    niter : int
+        Number of iterations.
+    nmin : int
+        Minimum number of valid pixels in a row to measure its offset; rows with fewer are left uncorrected
+        (offset 0), e.g. the NaN padding rows.
+    verbose : bool
+        Print the rms of the row offsets measured at each iteration.
+
+    Returns
+    -------
+    total : 1D array (ny)
+        Total offset subtracted from each row (the same for all science frames).
+
+    Caveat: a large-scale gradient in the residuals (e.g. light from a companion outside the field) is also
+    partly absorbed as row offsets when est_mask covers only part of some rows.
+    """
+    if est_mask is None:
+        r_as = dist_to_pt(wdb.c_star, wdb.nx, wdb.ny) * wdb.pxscale.to(u.arcsec/u.pixel).value
+        est_mask = np.any(wdb.optzones, axis=0) & (r_as > r_core)
+    est_mask = np.asarray(est_mask, dtype=bool)
+    if est_mask.shape != wdb._imcube_sci.shape[-2:]:
+        raise ValueError(f'est_mask shape {est_mask.shape} does not match the science frames '
+                         f'{wdb._imcube_sci.shape[-2:]}; correct_row_offsets does not support cropped data.')
+
+    sci_orig = wdb._imcube_sci.copy()
+    total = np.zeros(sci_orig.shape[-2])
+    for it in range(niter):
+        reduc = wdb.run_rdi(save_products=False, derotate=False, correct_distortion=False)
+        res = np.nanmean(reduc.rolls, axis=0)  # mean over rolls; a single science exposure for our data
+        if res.shape != est_mask.shape:
+            raise ValueError(f'RDI residuals have shape {res.shape}, est_mask {est_mask.shape}.')
+        off = np.zeros_like(total)
+        for i, (row, m) in enumerate(zip(res, est_mask)):
+            good = m & np.isfinite(row)
+            if good.sum() >= nmin:
+                off[i] = np.median(row[good])
+        if verbose:
+            print(f'correct_row_offsets iter {it}: rms of row offsets = {np.std(off[off != 0]):.4g}')
+        total += off
+        wdb._imcube_sci = sci_orig - total[None, :, None]
+        if wdb.cropped_shape is None:
+            wdb.set_crop()
+        else:
+            wdb.set_crop(list(wdb.cropped_shape))
+    return total
+
+
 def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1):
     """
     Converts the parameter vector used by lnprob_Nrings into a dictionary of disk parameters. Returns (pdict, Nrings).
