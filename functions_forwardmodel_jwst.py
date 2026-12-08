@@ -1,4 +1,5 @@
 import json
+import re
 import numpy as np
 from scipy.special import gammaln
 
@@ -641,14 +642,28 @@ def grater_nring_2hg_disk_model(cent=np.array([160.,160.]),
 
 
 def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, h0=0.05, gamma=2.0, err=None, wdb=None, shared_params=None, prior_ranges=None, halfNbSlices=4, return_soln=False, plot_model=False, print_chisq=False, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                  ray_sampling='wedge', zmax_nsigma=3.):
+                  ray_sampling='wedge', zmax_nsigma=3., labels=None, fixed=None):
     """
-    parameters: [F, pa, incl, g1, (g2, wg1 if backscattering)], then for each ring i: [F_i, r0_i, <ring params>_i],
+    parameters: the parameter vector. Without labels (positional): [F, pa, incl, g1, (g2, wg1 if backscattering)],
+        then for each ring i: [F_i, r0_i, <ring params>_i],
         except the reference ring (ref_ring, default 1), whose F is fixed to 1 and left out: [r0_ref, <ring params>_ref].
         <ring params> are (ain, aout) for ring_model='2PowerLaws', (ain, aout, eps) for ring_model='2PowerLawsEps'
         or (fwhm,) for ring_model='Gaussian'. For ring_model='TanhGaps': [F, pa, incl, g1, (g2, wg1)], [rmin, rmax, lin, lout, gamma_sd], then
         [r_gapk, fwhm_gapk, d_gapk] for each gap (shared_params and ref_ring are not used).
         See nring_parameters_to_pdict.
+
+    labels: list of str or None
+        If given, the name of each entry of parameters, in the same order, and parameters is read by name instead
+        of by position (see labelled_parameters_to_pdict). Names are those of the model functions: 'flux', shared
+        parameters without a suffix (e.g. 'pa', 'incl'; list them in shared_params) and per-ring ones with '_i'
+        (e.g. 'r0_1', 'g1_2', 'F_2'). Any ring parameter can then be per ring or shared, for any ring_model, e.g.
+        labels=['flux', 'pa', 'incl', 'g1_1', 'g2_1', 'wg1_1', 'r0_1', 'ain_1', 'aout_1', 'eps_1',
+                'F_2', 'g1_2', 'g2_2', 'wg1_2', 'r0_2', 'ain_2', 'aout_2', 'eps_2'], shared_params=['pa', 'incl', 'h0', 'gamma'].
+        The names are checked by check_labelled_parameters.
+
+    fixed: dict or None
+        With labels only: parameters held constant, with the same names, e.g. {'g2_2': -0.1}. h0 and gamma are still
+        set with h0= and gamma= (unless labels or fixed contain them).
 
     ref_ring: int
         The ring used as flux reference (F=1); the other rings' F are relative to it. Default 1.
@@ -692,16 +707,24 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         wdb.set_crop(crop_size)
     # y1,y2,x1,x2 = wdb._crop_indices
 
-    ### extract disk parameters (shared parameters, then per-ring parameters)
-    pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+    ### extract disk parameters: by name if labels are given, otherwise by position
+    if labels is not None:
+        pdict, Nrings = labelled_parameters_to_pdict(parameters, labels, h0=h0, gamma=gamma, fixed=fixed,
+                                                     backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+        check_labelled_parameters(pdict, Nrings, labels, fixed=fixed, prior_ranges=prior_ranges,
+                                  ring_model=ring_model, ref_ring=ref_ring)
+    else:
+        if fixed:
+            raise ValueError('fixed needs labels: give the names of the sampled parameters with labels=...')
+        pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
     Fi = pdict['flux'] # mJy
 
     # apply priors (uniform priors add 0, Gaussian priors add -0.5*((x-mu)/sigma)**2; see lnprior)
     lp = lnprior(pdict, prior_ranges=prior_ranges)
     if not np.isfinite(lp):
         return -np.inf  # Return negative infinity if any parameter is outside its prior range
-    if ring_model == '2PowerLawsEps' and any(pdict[f'eps_{i+1}'] <= 0 for i in range(Nrings)):
-        return -np.inf  # the power-law smoothing exponents must be positive
+    if ring_model == '2PowerLawsEps' and any(v <= 0 for k, v in pdict.items() if re.match(r'^eps(_\d+)?$', k)):
+        return -np.inf  # the power-law smoothing exponents (eps, or eps_i) must be positive
 
     if ring_model == 'TanhGaps':
         # require rmin < rmax, gaps ordered by increasing radius (Nrings is the number of gaps here)
@@ -712,7 +735,7 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
             return -np.inf
     else:
         # require rings to be ordered by increasing r0 (avoids label switching between rings)
-        r0s = [pdict[f'r0_{i+1}'] for i in range(Nrings)]
+        r0s = [pdict[f'r0_{i}'] for i in range(1, Nrings+1) if f'r0_{i}' in pdict]
         if np.any(np.diff(r0s) <= 0):
             return -np.inf
     
@@ -868,6 +891,67 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
             pdict[f'F_{i}'] = 1.0
         j += len(keys)
     return pdict, Nrings
+
+
+## Named (labelled) parameter vectors for lnprob_Nrings
+# The parameters are read by name, the way obj_fn reads lmfit Parameters, so any ring parameter can be per ring
+# ('g1_2') or shared ('g1', listed in shared_params), and any parameter can be held fixed.
+
+
+def labelled_parameters_to_pdict(parameters, labels, h0=0.05, gamma=2.0, fixed=None, backscattering=False,
+                                 ring_model='2PowerLaws', ref_ring=1):
+    """
+    Named alternative to nring_parameters_to_pdict, used by lnprob_Nrings when it is given labels. Returns (pdict, N).
+
+    labels: the name of each entry of parameters, as the model functions call them: 'flux', shared parameters without
+        a suffix (e.g. 'pa', 'incl', 'g1') and per-ring ones with '_i' (e.g. 'r0_1', 'g1_2', 'F_2'). For
+        ring_model='TanhGaps': 'flux', 'pa', 'incl', 'g1', ..., 'rmin', 'rmax', 'lin', 'lout', 'gamma_sd' and
+        'r_gapk', 'fwhm_gapk', 'd_gapk' for each gap k.
+    fixed: dict or None, parameters held constant, with the same names (e.g. {'g2_2': 0.}).
+    h0, gamma: the shared h0 and gamma, unless labels or fixed contain them (as in nring_parameters_to_pdict).
+    backscattering: if False, the shared g2 = 0 and wg1 = 1 unless labels or fixed contain them (as in
+        nring_parameters_to_pdict).
+
+    For the ring models, the reference ring's F_<ref_ring> is set to 1 and N is the number of rings; for
+    ring_model='TanhGaps', N is the number of gaps.
+    """
+    if len(parameters) != len(labels):
+        raise ValueError(f'{len(parameters)} parameters for {len(labels)} labels')
+    pdict = {'h0': h0, 'gamma': gamma}
+    if not backscattering:
+        pdict.update(g2=0., wg1=1.)
+    pdict.update(fixed or {})
+    pdict.update(zip(labels, parameters))
+    if ring_model == 'TanhGaps':
+        N = len([k for k in pdict if re.match(r'^r_gap\d+$', k)])
+    else:
+        pdict[f'F_{ref_ring}'] = 1.0
+        N = max((int(m.group(1)) for m in (re.match(r'^.+_(\d+)$', k) for k in pdict) if m), default=0)  # largest ring index ('g1_2' -> 2)
+    return pdict, N
+
+
+def check_labelled_parameters(pdict, Nrings, labels, fixed=None, prior_ranges=None, ring_model='2PowerLaws',
+                              ref_ring=1):
+    """
+    Raises a ValueError listing the mistakes in the names given to lnprob_Nrings(labels=..., fixed=...) that would
+    otherwise go unnoticed: a parameter both sampled and fixed (the fixed value would be ignored), a prior_ranges key
+    that matches no parameter (lnprior would ignore its prior), and, for the ring models, a ring other than ref_ring
+    without F_i (it would silently get F = 1). A ring missing another argument needs no check here: the model
+    functions raise a TypeError or KeyError for it.
+    """
+    problems = []
+    both = sorted(set(labels) & set(fixed or {}))
+    if both:
+        problems.append(f'both sampled (in labels) and fixed: {both}')
+    unmatched = sorted(k for k in (prior_ranges or {}) if k not in pdict)
+    if unmatched:
+        problems.append(f'prior_ranges keys that match no parameter (their priors would be ignored): {unmatched}')
+    if ring_model != 'TanhGaps':
+        no_F = [f'F_{i}' for i in range(1, Nrings+1) if f'F_{i}' not in pdict]
+        if no_F:
+            problems.append(f'rings without their flux relative to ring {ref_ring}: sample or fix {no_F}')
+    if problems:
+        raise ValueError('Problems with the labelled parameters of lnprob_Nrings:\n  - ' + '\n  - '.join(problems))
 
 
 def set_reference_ring(p, ref_ring):
