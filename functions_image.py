@@ -186,7 +186,7 @@ def ellipse(x0,y0,phi,chi,a, PA):
     
     return xc , yc
  
-def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=100, Nphi=100, rms=0., BMAJ_arcsec=1., ps_arcsec=0.05, error_std=False, arc='elipse', rmin=0., wedge_width=0.):
+def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=100, Nphi=100, rms=0., BMAJ_arcsec=1., ps_arcsec=0.05, error_std=False, arc='elipse', rmin=0., wedge_width=0., center_pix=None):
 
     # image is a 2D image to use to extract the radial profile
     # image_pb is an image of the primary beam (optional)
@@ -198,7 +198,10 @@ def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=
     # rms [same units as image] is the image rms.
     # BMAJ_arcsec [arcsec] is the beam major axis
     # ps_arcsec [arcsec] is the pixel size in arcsec
-    
+    # center_pix (optional) = (xc, yc), 0-indexed (column, row) pixel position of the origin (star), can be fractional
+    #   e.g. Winnie's c_star, or star_pixel(xf, yf) for images loaded with fload_fits_image. Default: (Np//2, Np//2)
+    # NaN pixels (e.g. masked sources) are ignored, and the number of independent points is reduced accordingly
+
     # ################ SPATIAL GRID
     
     # calculate critical PA
@@ -220,12 +223,13 @@ def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=
                               inc=inc,
                               rmax=rmax,
                               Nr=Nr, 
-                              phis=phis_E, 
-                              rms=rms, 
+                              phis=phis_E,
+                              rms=rms,
                               BMAJ_arcsec=BMAJ_arcsec,
                               ps_arcsec=ps_arcsec,
                               error_std=error_std,
-                              rmin=rmin)
+                              rmin=rmin,
+                              center_pix=center_pix)
 
     Ir_W=radial_profile_wedge(image,
                               image_pb=image_pb, 
@@ -235,12 +239,13 @@ def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=
                               inc=inc,
                               rmax=rmax,
                               Nr=Nr, 
-                              phis=phis_W, 
-                              rms=rms, 
+                              phis=phis_W,
+                              rms=rms,
                               BMAJ_arcsec=BMAJ_arcsec,
                               ps_arcsec=ps_arcsec,
                               error_std=error_std,
-                              rmin=rmin)
+                              rmin=rmin,
+                              center_pix=center_pix)
 
 
     r, I, I_err = Ir_E[0], np.mean((Ir_E[1], Ir_W[1]), axis=0), np.hypot(Ir_E[2], Ir_W[2]) / 2
@@ -248,7 +253,7 @@ def radial_profile(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=
     
     return np.array([r, I, I_err]) 
 
-def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=100, phis=np.linspace(0., 360., 100), rms=0., BMAJ_arcsec=1., ps_arcsec=0.05, error_std=False, arc='elipse', rmin=0.):
+def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax=5,Nr=100, phis=np.linspace(0., 360., 100), rms=0., BMAJ_arcsec=1., ps_arcsec=0.05, error_std=False, arc='elipse', rmin=0., center_pix=None):
 
     # image is a 2D image to use to extract the radial profile
     # image_pb is an image of the primary beam (optional)
@@ -264,11 +269,18 @@ def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax
     # ################ SPATIAL GRID
     
     Np=len(image[:,0])
-    
+    Ny_im, Nx_im = np.shape(image)
+
     # check if image_pb is an array:
     if not hasattr(image_pb,"__len__"):
-        image_pb=np.ones((Np, Np))
-    
+        image_pb=np.ones((Ny_im, Nx_im))
+
+    # pixel position of the origin (RA, Dec offsets = 0)
+    if center_pix is None:
+        xc_pix, yc_pix = Nx_im//2, Ny_im//2
+    else:
+        xc_pix, yc_pix = center_pix
+
     xs, ys, xedge, yedge = xyarray(Np, ps_arcsec)
     
     # R phi
@@ -298,19 +310,23 @@ def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax
             XS1,YS1=ellipse(x0,y0,phi1,chi,ai, PA_rad)
 
             
-            ip1 = -int(XS1/ps_arcsec)+Np//2
-            jp1 = int(YS1/ps_arcsec)+Np//2
+            # nearest pixel (RA increases towards lower column index)
+            ip1 = int(np.round(xc_pix - XS1/ps_arcsec))
+            jp1 = int(np.round(yc_pix + YS1/ps_arcsec))
 
-            Irs1[i_r,i_p] = image[jp1,ip1] 
-            Irs2[i_r,i_p] = image_pb[jp1,ip1]
-        
+            if 0 <= ip1 < Nx_im and 0 <= jp1 < Ny_im:
+                Irs1[i_r,i_p] = image[jp1,ip1]
+                Irs2[i_r,i_p] = image_pb[jp1,ip1]
+            else: # outside the image
+                Irs1[i_r,i_p] = np.nan
+                Irs2[i_r,i_p] = np.nan
+
     Ir1=np.nanmean(Irs1, axis=1) # mean intensity in Jy/beam
-    Ir2=np.zeros(Nr)
-    
-    for i in range(Nphi):
-        Ir2=Ir2+(rms/Irs2[:,i])**2.0
-
-    Ir2=np.sqrt(Ir2/(Nphi))
+    # fraction of valid (non-NaN) samples at each radius
+    f_valid=np.sum(np.isfinite(Irs1), axis=1)/float(Nphi)
+    # rms noise along the ellipse (accounting for the pb), ignoring NaN samples
+    pb_valid=np.where(np.isfinite(Irs1), Irs2, np.nan)
+    Ir2=np.sqrt(np.nanmean((rms/pb_valid)**2.0, axis=1))
 
     # Calculate number of independent points 
 
@@ -320,7 +336,8 @@ def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax
         arclength, phiint= arc_length(1.0,1.0/chi, phis_rad[0]-PA_rad, phis_rad[-1]-PA_rad)
 
     print('arc length = {:.1f} deg '.format( arclength*180.0/np.pi))
-    Nindeps_1=rs*arclength/BMAJ_arcsec
+    # only the non-NaN part of the arc contributes independent points
+    Nindeps_1=rs*arclength*f_valid/BMAJ_arcsec
     Nindeps_1[Nindeps_1<1.0]=1.0
     
     if error_std:
@@ -854,15 +871,23 @@ def fload_fits_image(path_image, path_pbcor='', rms=0., ps_final=0., XMAX=0., YM
 
         # print('roll_x, roll_y = ', roll_x, roll_y)
         data1=np.roll(data1, (roll_y, roll_x), axis=(0,1))
-        # for i in range(Nfx+1):
-        #     xf[i]=-(i-header1['CRPIX1'])*psf_arcsec
-        # for i in range(Nfy+1):
-        #     yf[i]=(i-header1['CRPIX2'])*psf_arcsec 
+
+        # The integer roll cannot always put CRPIX (1-indexed) exactly at the grid centre (0-indexed pixel
+        # coordinate Nx/2-0.5), e.g. CRPIX1=229.5 with Nx=457 leaves it half a pixel off. Shift the
+        # coordinates by the residual offset so that (0, 0) is exactly at CRPIX (the star).
+        # Use star_pixel(xf, yf) to get the 0-indexed pixel position of the star, e.g. for radial_profile(center_pix=...).
+        dx_pix=(header1['CRPIX1']-1.0+roll_x) - (Nx/2.0-0.5)
+        dy_pix=(header1['CRPIX2']-1.0+roll_y) - (Ny/2.0-0.5)
+        if dx_pix!=0. or dy_pix!=0.:
+            print('star offset from grid centre after roll (pixels): dx={}, dy={}'.format(dx_pix, dy_pix))
+    else:
+        dx_pix=0.
+        dy_pix=0.
 
     for i in range(Nfx+1):
-        xf[i]=-(i-Nfx/2.0)*psf_arcsec
+        xf[i]=-(i-Nfx/2.0)*psf_arcsec + dx_pix*ps_arcsec1
     for i in range(Nfy+1):
-        yf[i]=(i-Nfy/2.0)*psf_arcsec 
+        yf[i]=(i-Nfy/2.0)*psf_arcsec - dy_pix*ps_arcsec1
 
    
 
@@ -916,10 +941,19 @@ def xyarray(Np, ps_arcsec):
         yedge[i]=(i-Np/2.0)*ps_arcsec#+ps_arcsec/2.0
 
     for i in range(Np):
-        xs[i]=-(i-Np/2.0)*ps_arcsec-ps_arcsec/2.0           
+        xs[i]=-(i-Np/2.0)*ps_arcsec-ps_arcsec/2.0
         ys[i]=(i-Np/2.0)*ps_arcsec+ps_arcsec/2.0
 
     return xs, ys, xedge, yedge
+
+def star_pixel(xedges, yedges):
+    # 0-indexed (column, row) pixel position of the origin (0, 0) for a grid with pixel edges xedges (RA offset,
+    # decreasing with column) and yedges (Dec offset, increasing with row), e.g. as returned by fload_fits_image.
+    # Pass it as center_pix to radial_profile.
+    ps=abs(xedges[1]-xedges[0])
+    xc=xedges[0]/ps-0.5
+    yc=-yedges[0]/ps-0.5
+    return xc, yc
 
 
 
