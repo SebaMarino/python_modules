@@ -641,7 +641,7 @@ def grater_nring_2hg_disk_model(cent=np.array([160.,160.]),
 
 
 def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, h0=0.05, gamma=2.0, err=None, wdb=None, shared_params=None, prior_ranges=None, halfNbSlices=4, return_soln=False, plot_model=False, print_chisq=False, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                  ray_sampling='wedge', zmax_nsigma=3.):
+                  ray_sampling='wedge', zmax_nsigma=3., offsets=False):
     """
     parameters: [F, pa, incl, g1, (g2, wg1 if backscattering)], then for each ring i: [F_i, r0_i, <ring params>_i],
         except the reference ring (ref_ring, default 1), whose F is fixed to 1 and left out: [r0_ref, <ring params>_ref].
@@ -649,6 +649,12 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         or (fwhm,) for ring_model='Gaussian'. For ring_model='TanhGaps': [F, pa, incl, g1, (g2, wg1)], [rmin, rmax, lin, lout, gamma_sd], then
         [r_gapk, fwhm_gapk, d_gapk] for each gap (shared_params and ref_ring are not used).
         See nring_parameters_to_pdict.
+
+    offsets: bool
+        If True, two more parameters are appended at the end of the vector, [xdo, ydo]: the offset of the disk
+        centre from the star in au, in the disk frame (xdo along the major axis, ydo along the deprojected minor axis,
+        as in VIP). The same offset applies to all rings. Set their priors with prior_ranges, e.g.
+        {'xdo': (-10, 10), 'ydo': (-10, 10)}. Default False (disk centred on the star).
 
     ref_ring: int
         The ring used as flux reference (F=1); the other rings' F are relative to it. Default 1.
@@ -693,7 +699,11 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
     # y1,y2,x1,x2 = wdb._crop_indices
 
     ### extract disk parameters (shared parameters, then per-ring parameters)
-    pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+    pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring,
+                                              offsets=offsets)
+    # the disk offset is shared by all rings
+    shared_params = list(shared_params) if shared_params is not None else []
+    shared_params += [k for k in ('xdo', 'ydo') if k not in shared_params]
     Fi = pdict['flux'] # mJy
 
     # apply priors (uniform priors add 0, Gaussian priors add -0.5*((x-mu)/sigma)**2; see lnprior)
@@ -905,7 +915,8 @@ def correct_row_offsets(wdb, optzones=None, est_mask=None, r_core=0.5, niter=4, 
     return total
 
 
-def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1):
+def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
+                              offsets=False):
     """
     Converts the parameter vector used by lnprob_Nrings into a dictionary of disk parameters. Returns (pdict, Nrings).
 
@@ -918,7 +929,17 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
     For ring_model='TanhGaps' (a single power-law disk with tanh edges and Gaussian gaps, see tanh_gaps_profile),
     the shared parameters are followed by [rmin, rmax, lin, lout, gamma_sd] and then [r_gapk, fwhm_gapk, d_gapk] for
     each gap k = 1..Ngaps (ref_ring is ignored). Returns (pdict, Ngaps).
+
+    offsets: if True, the last two parameters are the offsets of the disk centre from the star, [xdo, ydo], shared
+    by all rings (or by the disk and its gaps for 'TanhGaps'). They are in au and in the disk frame, as in VIP:
+    xdo along the major axis and ydo along the minor axis (deprojected). Without offsets, xdo = ydo = 0.
     """
+    parameters = np.asarray(parameters)
+    if offsets:
+        xdo, ydo = parameters[-2:]
+        parameters = parameters[:-2]
+    else:
+        xdo = ydo = 0.
     Fi, pai, incli, g1i = parameters[0:4]
     if backscattering:
         g2i, wg1i = parameters[4:6]
@@ -938,7 +959,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
                              f"{', '.join(disk_keys)}, and each gap {', '.join(gap_keys)}.")
         Ngaps = int(Ngaps)
         pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-                 'g1': g1i, 'g2': g2i, 'wg1': wg1i}
+                 'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
         pdict.update(zip(disk_keys, parameters[Nshared:Nshared+len(disk_keys)]))
         j = Nshared+len(disk_keys)
         for k in range(1, Ngaps+1):
@@ -962,7 +983,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
         raise ValueError(f"ref_ring={ref_ring} but the parameters describe {Nrings} ring(s).")
 
     pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-             'g1': g1i, 'g2': g2i, 'wg1': wg1i}
+             'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
     j = Nshared
     for i in range(1, Nrings+1):
         keys = ['r0']+ring_keys if i == ref_ring else ['F', 'r0']+ring_keys
