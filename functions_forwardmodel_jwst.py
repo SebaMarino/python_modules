@@ -712,7 +712,7 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         pdict, Nrings = labelled_parameters_to_pdict(parameters, labels, h0=h0, gamma=gamma, fixed=fixed,
                                                      backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
         check_labelled_parameters(pdict, Nrings, labels, fixed=fixed, prior_ranges=prior_ranges,
-                                  ring_model=ring_model, ref_ring=ref_ring)
+                                  ring_model=ring_model, ref_ring=ref_ring, shared_params=shared_params)
     else:
         if fixed:
             raise ValueError('fixed needs labels: give the names of the sampled parameters with labels=...')
@@ -931,22 +931,33 @@ def labelled_parameters_to_pdict(parameters, labels, h0=0.05, gamma=2.0, fixed=N
 
 
 def check_labelled_parameters(pdict, Nrings, labels, fixed=None, prior_ranges=None, ring_model='2PowerLaws',
-                              ref_ring=1):
+                              ref_ring=1, shared_params=None):
     """
     Raises a ValueError listing the mistakes in the names given to lnprob_Nrings(labels=..., fixed=...) that would
-    otherwise go unnoticed: a parameter both sampled and fixed (the fixed value would be ignored), a prior_ranges key
-    that matches no parameter (lnprior would ignore its prior), and, for the ring models, a ring other than ref_ring
-    without F_i (it would silently get F = 1). A ring missing another argument needs no check here: the model
+    otherwise go unnoticed: a name given more than once in labels and fixed (only one value would be used) and a
+    prior_ranges key that matches no parameter (lnprior would ignore its prior). For the ring models, also:
+    F_<ref_ring> in labels or fixed (it is always set to 1), a ref_ring that is not one of the rings, a name without
+    a ring suffix that is not in shared_params (the model would ignore it), and a ring other than ref_ring without
+    F_i (it would silently get F = 1). A ring missing another argument needs no check here: the model
     functions raise a TypeError or KeyError for it.
     """
     problems = []
-    both = sorted(set(labels) & set(fixed or {}))
-    if both:
-        problems.append(f'both sampled (in labels) and fixed: {both}')
+    names = list(labels) + list(fixed or {})
+    repeated = sorted({k for k in names if names.count(k) > 1})
+    if repeated:
+        problems.append(f'given more than once in labels and fixed: {repeated}')
     unmatched = sorted(k for k in (prior_ranges or {}) if k not in pdict)
     if unmatched:
         problems.append(f'prior_ranges keys that match no parameter (their priors would be ignored): {unmatched}')
     if ring_model != 'TanhGaps':
+        if f'F_{ref_ring}' in names:
+            problems.append(f'F_{ref_ring} is always 1 (ref_ring={ref_ring}): remove it from labels and fixed')
+        if f'r0_{ref_ring}' not in pdict and 'r0' not in pdict:
+            problems.append(f'ref_ring={ref_ring}, but there is no r0_{ref_ring}')
+        unused = sorted(k for k in set(names) if k != 'flux' and not k.split('_')[-1].isdigit()
+                        and k not in (shared_params or []))
+        if unused:
+            problems.append(f'not in shared_params and without a ring suffix (they would be ignored): {unused}')
         no_F = [f'F_{i}' for i in range(1, Nrings+1) if f'F_{i}' not in pdict]
         if no_F:
             problems.append(f'rings without their flux relative to ring {ref_ring}: sample or fix {no_F}')
