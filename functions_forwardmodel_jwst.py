@@ -677,8 +677,9 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         prior with prior_ranges, e.g. {'eps_1': (0.5, 20.)}; eps_i <= 0 always returns -inf.
 
     prior_ranges: dict or None
-        Priors on the parameters (keys as in pdict, see nring_parameters_to_pdict): (lower, upper) for uniform,
-        ('gaussian', mu, sigma) or ('gaussian', mu, sigma, lower, upper) for a (truncated) Gaussian. See lnprior.
+        Priors on the parameters (keys as in pdict, see nring_parameters_to_pdict, or the names in labels):
+        (lower, upper) for uniform, ('gaussian', mu, sigma) or ('gaussian', mu, sigma, lower, upper) for a (truncated)
+        Gaussian. See lnprior. A key that matches no parameter raises an error with labels, and is ignored without.
         The returned value is the log likelihood plus the log prior.
 
     wdb: winnie SpaceRDI object
@@ -938,8 +939,8 @@ def check_labelled_parameters(pdict, Nrings, labels, fixed=None, prior_ranges=No
     prior_ranges key that matches no parameter (lnprior would ignore its prior). For the ring models, also:
     F_<ref_ring> in labels or fixed (it is always set to 1), a ref_ring that is not one of the rings, a name without
     a ring suffix that is not in shared_params (the model would ignore it), and a ring other than ref_ring without
-    F_i (it would silently get F = 1). A ring missing another argument needs no check here: the model
-    functions raise a TypeError or KeyError for it.
+    F_i (it would silently get F = 1). A ring missing a required argument (e.g. r0_i) needs no check here: the
+    model functions raise a TypeError for it. Optional ones take their defaults (e.g. eps = 2, e = 0).
     """
     problems = []
     names = list(labels) + list(fixed or {})
