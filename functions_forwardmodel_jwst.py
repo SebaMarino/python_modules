@@ -642,7 +642,7 @@ def grater_nring_2hg_disk_model(cent=np.array([160.,160.]),
 
 
 def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, h0=0.05, gamma=2.0, err=None, wdb=None, shared_params=None, prior_ranges=None, halfNbSlices=4, return_soln=False, plot_model=False, print_chisq=False, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                  ray_sampling='wedge', zmax_nsigma=3., labels=None, fixed=None):
+                  ray_sampling='wedge', zmax_nsigma=3., offsets=False, labels=None, fixed=None):
     """
     parameters: the parameter vector. Without labels (positional): [F, pa, incl, g1, (g2, wg1 if backscattering)],
         then for each ring i: [F_i, r0_i, <ring params>_i],
@@ -651,6 +651,14 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         or (fwhm,) for ring_model='Gaussian'. For ring_model='TanhGaps': [F, pa, incl, g1, (g2, wg1)], [rmin, rmax, lin, lout, gamma_sd], then
         [r_gapk, fwhm_gapk, d_gapk] for each gap (shared_params and ref_ring are not used).
         See nring_parameters_to_pdict.
+
+    offsets: bool
+        If True, two more parameters are appended at the end of the vector, [xdo, ydo]: the offset of the disk
+        centre from the star in au, in the disk frame (xdo along the major axis, ydo along the deprojected minor axis,
+        as in VIP). The same offset applies to all rings. Set their priors with prior_ranges, e.g.
+        {'xdo': (-10, 10), 'ydo': (-10, 10)}. Default False (disk centred on the star).
+        Only needed without labels, where parameters are read by position. With labels, leave offsets=False and name
+        'xdo' and 'ydo' in labels (to fit them) or in fixed (to hold them constant).
 
     labels: list of str or None
         If given, the name of each entry of parameters, in the same order, and parameters is read by name instead
@@ -710,14 +718,21 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
 
     ### extract disk parameters: by name if labels are given, otherwise by position
     if labels is not None:
+        if offsets:
+            raise ValueError("offsets=True is only for parameters without labels: name 'xdo' and 'ydo' in labels or fixed instead")
         pdict, Nrings = labelled_parameters_to_pdict(parameters, labels, h0=h0, gamma=gamma, fixed=fixed,
                                                      backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
-        check_labelled_parameters(pdict, Nrings, labels, fixed=fixed, prior_ranges=prior_ranges,
-                                  ring_model=ring_model, ref_ring=ref_ring, shared_params=shared_params)
     else:
         if fixed:
             raise ValueError('fixed needs labels: give the names of the sampled parameters with labels=...')
-        pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+        pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring,
+                                                  offsets=offsets)
+    # the disk offset, if given, is shared by all rings
+    shared_params = list(shared_params) if shared_params is not None else []
+    shared_params += [k for k in ('xdo', 'ydo') if k in pdict and k not in shared_params]
+    if labels is not None:
+        check_labelled_parameters(pdict, Nrings, labels, fixed=fixed, prior_ranges=prior_ranges,
+                                  ring_model=ring_model, ref_ring=ref_ring, shared_params=shared_params)
     Fi = pdict['flux'] # mJy
 
     # apply priors (uniform priors add 0, Gaussian priors add -0.5*((x-mu)/sigma)**2; see lnprior)
@@ -825,7 +840,112 @@ def promote_spacerdi_to_float64(wdb):
         wdb.set_crop(list(wdb.cropped_shape))
 
 
-def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1):
+def correct_row_offsets(wdb, optzones=None, est_mask=None, r_core=0.5, niter=4, nmin=20, verbose=True):
+    """
+    Removes horizontal stripes (an additive offset per detector row) from the science frames of a winnie SpaceRDI
+    object, modifying the full (uncropped) frames wdb._imcube_sci in place, so the correction also holds if the data
+    are uncropped later. Returns the total offset subtracted from each row.
+
+    The stripes are probably left by spaceKLIP's 1/f correction (subtract_1overf), whose row model is noisy and
+    biased in the rows that cross the star, so errors in it are additive per row.
+
+    Each iteration runs RDI in the detector frame (no derotation) on the full frame, takes the median of the
+    residuals in each row over the pixels of est_mask, and subtracts it from the science frames. The RDI fit absorbs
+    part of the stripes, so each pass recovers what the fit absorbed in the previous one; the rms of the new offsets
+    drops by ~5-10x per iteration.
+
+    The data are uncropped while the offsets are measured; afterwards the crop, the zones and the RDI settings that
+    were set before the call are restored, and winnie's reference cache is rebuilt for them (so forward-model RDI
+    runs, which reuse the cache, stay consistent). Call it after wdb.rdi_presets() (or the settings to use).
+    The original frames can be restored with: wdb._imcube_sci = sci_orig; then refresh with wdb.set_crop(...)
+    (see promote_spacerdi_to_float64).
+
+    Parameters
+    ----------
+    wdb : winnie.SpaceRDI
+        The SpaceRDI object; wdb._imcube_sci is modified in place.
+    optzones : 3D bool array (nzones, ny, nx) or None
+        Full-frame optimization zone(s) used for the RDI fit while measuring the offsets; the current zones are
+        restored afterwards. They should exclude the disc and any sources (e.g. disc annulus and companions masked),
+        since by default the offsets are also measured in them. If None, the current zones (wdb._optzones) are used.
+    est_mask : 2D bool array (ny, nx) or None
+        Full-frame mask of the pixels used to measure the row medians. If None, the union of the optimization zones
+        used for the fit, excluding pixels closer than r_core to the star. It must cover the rows to correct and must
+        exclude the disc: the offsets are the medians of the RDI residuals, which include the disc flux.
+    r_core : float
+        Radius (arcsec) around the star excluded from the default est_mask (noisy coronagraph core).
+        Ignored if est_mask is given.
+    niter : int
+        Number of iterations.
+    nmin : int
+        Minimum number of valid pixels in a row to measure its offset; rows with fewer are left uncorrected
+        (offset 0), e.g. the NaN padding rows.
+    verbose : bool
+        Print the rms of the row offsets measured at each iteration.
+
+    Returns
+    -------
+    total : 1D array
+        Total offset subtracted from each row of the full frames (the same for all science frames).
+
+    Caveat: a large-scale gradient in the residuals (e.g. light from a companion outside the field) is also
+    partly absorbed as row offsets when est_mask covers only part of some rows.
+    """
+    # state to restore afterwards
+    cropped_shape = (None if wdb.cropped_shape is None else list(wdb.cropped_shape))
+    crop_indices = (None if cropped_shape is None else list(wdb._crop_indices))
+    zones_orig = (wdb._optzones.copy(), wdb._subzones.copy())
+
+    full_shape = wdb._imcube_sci.shape[-2:]
+    try:
+        wdb.set_crop()  # measure on the full frame
+        if optzones is not None:
+            optzones = np.asarray(optzones, dtype=bool)
+            if optzones.ndim == 2:
+                optzones = optzones[None]
+            if optzones.shape[-2:] != full_shape:
+                raise ValueError(f'optzones must be full frame {full_shape}, got {optzones.shape[-2:]}.')
+            wdb.set_zones(optzones, wdb._subzones.reshape(-1, *full_shape))
+
+        if est_mask is None:
+            r_as = dist_to_pt(wdb.c_star, wdb.nx, wdb.ny) * wdb.pxscale.to(u.arcsec/u.pixel).value
+            est_mask = np.any(np.reshape(wdb.optzones, (-1, *full_shape)), axis=0) & (r_as > r_core)
+        est_mask = np.asarray(est_mask, dtype=bool)
+        if est_mask.shape != full_shape:
+            raise ValueError(f'est_mask must be full frame {full_shape}, got {est_mask.shape}.')
+
+        sci_orig = wdb._imcube_sci.copy()
+        total = np.zeros(full_shape[0])
+        for it in range(niter):
+            reduc = wdb.run_rdi(save_products=False, derotate=False, correct_distortion=False)
+            res = np.nanmean(reduc.rolls, axis=0)  # mean over rolls; a single science exposure for our data
+            off = np.zeros(full_shape[0])
+            for i, (row, m) in enumerate(zip(res, est_mask)):
+                good = m & np.isfinite(row)
+                if good.sum() >= nmin:
+                    off[i] = np.median(row[good])
+            if verbose:
+                print(f'correct_row_offsets iter {it}: rms of row offsets = {np.std(off[off != 0]):.4g}, '
+                      f'rows corrected = {np.sum(off != 0)}')
+            total += off
+            wdb._imcube_sci = sci_orig - total[None, :, None]
+            wdb.set_crop()  # refresh the views of the (uncropped) data
+    finally:
+        # restore the zones, the crop and the reference cache that were set before the call
+        wdb.set_crop()
+        if optzones is not None:
+            wdb.set_zones(*[np.reshape(z, (-1, *full_shape)) for z in zones_orig])
+        if cropped_shape is not None:
+            wdb.set_crop(cropped_shape)
+            if list(wdb._crop_indices) != crop_indices:
+                print(f'Warning: crop indices changed from {crop_indices} to {list(wdb._crop_indices)}; '
+                      f'call wdb.set_crop(...) again as in your notebook.')
+        wdb._build_reference_cache(**wdb.rdi_settings)
+    return total
+
+
+def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
+                              offsets=False):
     """
     Converts the parameter vector used by lnprob_Nrings into a dictionary of disk parameters. Returns (pdict, Nrings).
 
@@ -838,7 +958,17 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
     For ring_model='TanhGaps' (a single power-law disk with tanh edges and Gaussian gaps, see tanh_gaps_profile),
     the shared parameters are followed by [rmin, rmax, lin, lout, gamma_sd] and then [r_gapk, fwhm_gapk, d_gapk] for
     each gap k = 1..Ngaps (ref_ring is ignored). Returns (pdict, Ngaps).
+
+    offsets: if True, the last two parameters are the offsets of the disk centre from the star, [xdo, ydo], shared
+    by all rings (or by the disk and its gaps for 'TanhGaps'). They are in au and in the disk frame, as in VIP:
+    xdo along the major axis and ydo along the minor axis (deprojected). Without offsets, xdo = ydo = 0.
     """
+    parameters = np.asarray(parameters)
+    if offsets:
+        xdo, ydo = parameters[-2:]
+        parameters = parameters[:-2]
+    else:
+        xdo = ydo = 0.
     Fi, pai, incli, g1i = parameters[0:4]
     if backscattering:
         g2i, wg1i = parameters[4:6]
@@ -858,7 +988,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
                              f"{', '.join(disk_keys)}, and each gap {', '.join(gap_keys)}.")
         Ngaps = int(Ngaps)
         pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-                 'g1': g1i, 'g2': g2i, 'wg1': wg1i}
+                 'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
         pdict.update(zip(disk_keys, parameters[Nshared:Nshared+len(disk_keys)]))
         j = Nshared+len(disk_keys)
         for k in range(1, Ngaps+1):
@@ -882,7 +1012,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
         raise ValueError(f"ref_ring={ref_ring} but the parameters describe {Nrings} ring(s).")
 
     pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-             'g1': g1i, 'g2': g2i, 'wg1': wg1i}
+             'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
     j = Nshared
     for i in range(1, Nrings+1):
         keys = ['r0']+ring_keys if i == ref_ring else ['F', 'r0']+ring_keys
