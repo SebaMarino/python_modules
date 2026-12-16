@@ -1,9 +1,15 @@
+import contextlib
+import io
 import json
 import re
+import time
 import numpy as np
+from scipy import fft
 from scipy.special import gammaln
 
 
+import winnie.space
+from winnie.convolution import convolve_with_spatial_psfs
 from winnie.plot import animate_quick_implot, quick_implot, mpl, plt
 from winnie.utils import (
     dist_to_pt,
@@ -838,6 +844,173 @@ def promote_spacerdi_to_float64(wdb):
         wdb.set_crop()
     else:
         wdb.set_crop(list(wdb.cropped_shape))
+
+
+class PCAConvolution:
+    """
+    PSF convolution with a PSF that changes with position, using a PCA of the PSFs. Faster replacement for winnie's
+    convolve_with_spatial_psfs, switched on with set_psf_convolution.
+
+    winnie convolves each patch of the image with its own PSF (~1000 convolutions per roll for the MIRI 4QPM). Here,
+    each PSF is written as a sum of pca_modes images (modes) that are the same everywhere in the field:
+        PSF_i = sum_k coeffs[k, i] * modes[k]
+    so the convolved image only needs one convolution per mode:
+        convolved = sum_k (image * coeffs[k] at each pixel) convolved with modes[k]
+    This is the PCA of KLIP, applied to the model PSFs (without subtracting their mean).
+
+    Parameters
+    ----------
+    psfs : 3D array (npsf, ny_psf, nx_psf)
+        PSFs at the sampled positions (wdb.convolver.psfs).
+    image_shape : tuple (ny, nx)
+        Shape of the oversampled images to convolve.
+    pca_modes : int
+        Number of modes to keep, at most npsf. More modes are more accurate, but slower.
+    """
+    def __init__(self, psfs, image_shape, pca_modes=400):
+        npsf, ny_psf, nx_psf = psfs.shape
+        if not 1 <= pca_modes <= npsf:
+            raise ValueError(f'pca_modes must be between 1 and the number of PSFs, {npsf} (got {pca_modes}).')
+        self.psfs = psfs
+        self.image_shape = tuple(image_shape)
+
+        # PCA: eigenvectors of the (npsf, npsf) matrix of products between PSFs, sorted by increasing eigenvalue
+        psfs_flat = psfs.reshape(npsf, -1).astype(np.float64)
+        eigenvectors = np.linalg.eigh(psfs_flat @ psfs_flat.T)[1]
+        coeffs = eigenvectors[:, ::-1][:, :pca_modes].T
+        modes = (coeffs @ psfs_flat).reshape(pca_modes, ny_psf, nx_psf)
+
+        # The images are padded by half a PSF, so that the FFTs don't wrap flux around the edges. float32 is enough
+        # for the convolution, and faster.
+        self.y0, self.x0 = (ny_psf - 1)//2, (nx_psf - 1)//2
+        self.fft_shape = (fft.next_fast_len(image_shape[0] + ny_psf//2, real=True),
+                          fft.next_fast_len(image_shape[1] + nx_psf//2, real=True))
+        self.coeffs = coeffs.astype(np.float32)
+        self.modes_fft = fft.rfft2(modes.astype(np.float32), self.fft_shape)
+
+    def __call__(self, im_in, psfs, psf_inds, coron_tmap=None, **kwargs):
+        """Same arguments and output as winnie's convolve_with_spatial_psfs, which is used for any other PSFs or image shape."""
+        if psfs is not self.psfs or im_in.shape != self.image_shape:
+            return convolve_with_spatial_psfs(im_in, psfs, psf_inds, coron_tmap=coron_tmap, **kwargs)
+
+        im = im_in if coron_tmap is None else im_in*coron_tmap
+        im = im.astype(np.float32)
+        convolved_fft = np.zeros(self.modes_fft.shape[1:], dtype=np.complex64)
+        for coeff, mode_fft in zip(self.coeffs, self.modes_fft):
+            convolved_fft += fft.rfft2(im*coeff[psf_inds], self.fft_shape)*mode_fft
+        convolved = fft.irfft2(convolved_fft, self.fft_shape)
+
+        ny, nx = self.image_shape
+        return convolved[self.y0:self.y0+ny, self.x0:self.x0+nx].astype(np.float64)
+
+
+def set_psf_convolution(wdb, method='winnie', pca_modes=400):
+    """
+    Chooses how the disc models are convolved with the PSFs, for obj_fn, lnprob_Nrings and any other use of winnie in
+    this Python session. winnie's own files are not modified.
+
+    Call it after wdb.prepare_convolution(...) and wdb.set_crop(...), and before make_parallel_pool, so that the
+    workers inherit the choice. With 'pca', images of another shape (e.g. after uncropping the data) are convolved
+    with winnie's method, so call it again to use the PCA after changing the crop.
+
+    Parameters
+    ----------
+    wdb : winnie.SpaceRDI
+        The SpaceRDI object, with its PSFs ready.
+    method : str
+        'winnie' (winnie's own convolution, one PSF per patch) or 'pca' (see PCAConvolution).
+    pca_modes : int
+        Number of PCA modes for method='pca', at most the number of PSFs, len(wdb.convolver.psfs). The best value
+        depends on the PSF grid, the errors and the disc, so choose it for each dataset with recommend_pca_modes.
+        Typical values: ~400 for the MIRI 4QPM (~1000 PSFs, models ~10x faster than with winnie's method) and ~30 for
+        the NIRCam round masks (~40 PSFs, ~2-3x faster).
+
+    Example
+    -------
+        wdb.prepare_convolution(...)
+        wdb.set_crop(crop_size)
+        ffm.set_psf_convolution(wdb, method='pca', pca_modes=400)
+        # ... run the fit as usual (lmfit with obj_fn, or emcee with lnprob_Nrings) ...
+        ffm.set_psf_convolution(wdb, method='winnie')  # back to winnie's convolution
+    """
+    if method == 'winnie':
+        winnie.space.convolve_with_spatial_psfs = convolve_with_spatial_psfs
+    elif method == 'pca':
+        image_shape = wdb.convolver.psf_inds_osamp[0].shape
+        winnie.space.convolve_with_spatial_psfs = PCAConvolution(wdb.convolver.psfs, image_shape, pca_modes=pca_modes)
+    else:
+        raise ValueError(f"method must be 'winnie' or 'pca' (got {method!r}).")
+
+
+def recommend_pca_modes(wdb, chi2_func, test_parameters, pca_modes=(100, 200, 300, 400, 500, 600), tol=0.1):
+    """
+    Recommends the number of PCA modes for set_psf_convolution(wdb, method='pca'). Computes the chi2 of a few models with
+    winnie's convolution and with each number of modes, and prints the change in ln P = -chi2/2 and the time per model.
+
+    More modes are more accurate but slower, so the recommended value is the smallest one that changes ln P by less than
+    tol for all the models. Run it once per dataset (the result depends on the PSF grid, the errors and the disc), and
+    again with the best fit if it ends up far from test_parameters. The convolution in use before the call is restored.
+
+    Parameters
+    ----------
+    wdb : winnie.SpaceRDI
+        The SpaceRDI object, ready for the fit (PSFs, crop, zones and RDI).
+    chi2_func : function
+        Function to compute the chi2 of a model from its parameters, with the same settings as in the fit (see the example).
+    test_parameters : list
+        Parameters of the models to test (about 5, near the expected best fit): lmfit.Parameters or emcee vectors.
+    pca_modes : list of int
+        Numbers of modes to test. Values above the number of PSFs, len(wdb.convolver.psfs), are skipped. The default
+        is for the MIRI 4QPM (~1000 PSFs). For NIRCam (~40 PSFs), use e.g. pca_modes=(10, 20, 30, 40).
+    tol : float
+        Largest acceptable change in ln P.
+
+    Returns
+    -------
+    The recommended number of modes, or None if no tested value reaches tol.
+
+    Example
+    -------
+        # lmfit (fit_kws: the keywords of obj_fn used in the fit)
+        chi2_func = lambda p: np.sum(ffm.obj_fn(p, rdi_reduc, wdb, roi, distance, **fit_kws)**2)
+
+        # or emcee (lnprob_kwargs: the keywords of lnprob_Nrings used in the MCMC)
+        chi2_func = lambda p: -2*ffm.lnprob_Nrings(p, **lnprob_kwargs)
+
+        ffm.recommend_pca_modes(wdb, chi2_func, [p_start])  # p_start: starting parameters of the fit
+    """
+    def run_models():
+        with contextlib.redirect_stdout(io.StringIO()): # hide the chi2 printed for each model
+            start = time.perf_counter()
+            chi2 = np.array([chi2_func(p) for p in test_parameters])
+            return chi2, (time.perf_counter() - start)/len(test_parameters)
+
+    previous_convolution, previous_ncores = winnie.space.convolve_with_spatial_psfs, wdb.convolver.ncores
+    recommended = None
+    try:
+        wdb.convolver.ncores = 1 # one core, as in the workers of make_parallel_pool
+        set_psf_convolution(wdb, method='winnie')
+        chi2_winnie, time_winnie = run_models()
+        if not np.all(np.isfinite(chi2_winnie)):
+            raise ValueError('The chi2 of some test_parameters is not finite. Are they all inside the priors?')
+        print('pca_modes   largest change in ln P   time per model (1 core)')
+        print(f'   winnie                        -   {time_winnie:.2f} s')
+        for n in sorted(pca_modes):
+            if n > len(wdb.convolver.psfs):
+                print(f'{n:9d}   skipped: more than the number of PSFs ({len(wdb.convolver.psfs)})')
+                continue
+            set_psf_convolution(wdb, method='pca', pca_modes=n)
+            chi2, time_pca = run_models()
+            dlnp = np.max(np.abs(chi2 - chi2_winnie))/2
+            note = ''
+            if recommended is None and dlnp < tol:
+                recommended, note = n, '   <- recommended'
+            print(f'{n:9d}   {dlnp:22.3f}   {time_pca:.2f} s ({time_winnie/time_pca:.0f}x faster){note}')
+    finally:
+        winnie.space.convolve_with_spatial_psfs, wdb.convolver.ncores = previous_convolution, previous_ncores
+    if recommended is None:
+        print(f"No tested value changes ln P by less than {tol}: try other values of pca_modes, or use method='winnie'.")
+    return recommended
 
 
 def correct_row_offsets(wdb, optzones=None, est_mask=None, r_core=0.5, niter=4, nmin=20, verbose=True):
