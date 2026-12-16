@@ -648,7 +648,7 @@ def grater_nring_2hg_disk_model(cent=np.array([160.,160.]),
 
 
 def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, h0=0.05, gamma=2.0, err=None, wdb=None, shared_params=None, prior_ranges=None, halfNbSlices=4, return_soln=False, plot_model=False, print_chisq=False, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                  ray_sampling='wedge', zmax_nsigma=3., offsets=False, labels=None, fixed=None):
+                  ray_sampling='wedge', zmax_nsigma=3., offsets=False, labels=None, fixed=None, all_rolls=False):
     """
     parameters: the parameter vector. Without labels (positional): [F, pa, incl, g1, (g2, wg1 if backscattering)],
         then for each ring i: [F_i, r0_i, <ring params>_i],
@@ -695,6 +695,11 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         (lower, upper) for uniform, ('gaussian', mu, sigma) or ('gaussian', mu, sigma, lower, upper) for a (truncated)
         Gaussian. See lnprior. A key that matches no parameter raises an error with labels, and is ignored without.
         The returned value is the log likelihood plus the log prior.
+
+    all_rolls: bool
+        If True, the chi2 is summed over all the rolls of rdi_reduc. err and roi can then have one map per roll
+        (nroll, ny, nx), or a single one (ny, nx) used for every roll. Default False: only the first roll is compared,
+        with err and roi of shape (ny, nx).
 
     wdb: winnie SpaceRDI object
         The forward-modeled RDI uses winnie's cached reference matrices (wdb._prepared_refmats), which a standard
@@ -799,7 +804,8 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
     if plot_model:
         # plot data, model and residuals
         pim = np.array([rdi_reduc.rolls[0], raw_model, fmrdi_reduc.rolls[0], rdi_reduc.rolls[0]-fmrdi_reduc.rolls[0]])
-        fig, (ax1,ax2, ax3, ax4) = quick_implot(np.where(roi, pim, np.nan), clim_perc=99., cmap='RdBu_r', show=False, 
+        roi_plot = roi if np.ndim(roi) == 2 else roi[0]
+        fig, (ax1,ax2, ax3, ax4) = quick_implot(np.where(roi_plot, pim, np.nan), clim_perc=99., cmap='RdBu_r', show=False, 
                                    show_ticks=True, 
                                    extent=rdi_reduc.extent)  
         # titles
@@ -810,7 +816,12 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
 
         
 
-    chisq = np.sum(((rdi_reduc.rolls[0]-fmrdi_reduc.rolls[0])/err)[roi]**2)
+    if all_rolls:
+        res = (rdi_reduc.rolls-fmrdi_reduc.rolls)/err
+        roi = np.broadcast_to(roi, res.shape)  # a single roi is used for every roll
+    else:
+        res = (rdi_reduc.rolls[0]-fmrdi_reduc.rolls[0])/err
+    chisq = np.sum(res[roi]**2)
 
     if print_chisq:
         # print Chisq and reduced chi-squared metric for current parameters
