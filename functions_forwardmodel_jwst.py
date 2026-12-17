@@ -1,4 +1,5 @@
 import contextlib
+import warnings
 import io
 import json
 import re
@@ -648,7 +649,7 @@ def grater_nring_2hg_disk_model(cent=np.array([160.,160.]),
 
 
 def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, h0=0.05, gamma=2.0, err=None, wdb=None, shared_params=None, prior_ranges=None, halfNbSlices=4, return_soln=False, plot_model=False, print_chisq=False, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                  ray_sampling='wedge', zmax_nsigma=3., offsets=False, labels=None, fixed=None, all_rolls=False):
+                  ray_sampling='wedge', zmax_nsigma=3., labels=None, fixed=None, all_rolls=False):
     """
     parameters: the parameter vector. Without labels (positional): [F, pa, incl, g1, (g2, wg1 if backscattering)],
         then for each ring i: [F_i, r0_i, <ring params>_i],
@@ -658,14 +659,6 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         [r_gapk, fwhm_gapk, d_gapk] for each gap (shared_params and ref_ring are not used).
         See nring_parameters_to_pdict.
 
-    offsets: bool
-        If True, two more parameters are appended at the end of the vector, [xdo, ydo]: the offset of the disk
-        centre from the star in au, in the disk frame (xdo along the major axis, ydo along the deprojected minor axis,
-        as in VIP). The same offset applies to all rings. Set their priors with prior_ranges, e.g.
-        {'xdo': (-10, 10), 'ydo': (-10, 10)}. Default False (disk centred on the star).
-        Only needed without labels, where parameters are read by position. With labels, leave offsets=False and name
-        'xdo' and 'ydo' in labels (to fit them) or in fixed (to hold them constant).
-
     labels: list of str or None
         If given, the name of each entry of parameters, in the same order, and parameters is read by name instead
         of by position (see labelled_parameters_to_pdict). Names are those of the model functions: 'flux', shared
@@ -674,6 +667,19 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         labels=['flux', 'pa', 'incl', 'g1_1', 'g2_1', 'wg1_1', 'r0_1', 'ain_1', 'aout_1', 'eps_1',
                 'F_2', 'g1_2', 'g2_2', 'wg1_2', 'r0_2', 'ain_2', 'aout_2', 'eps_2'], shared_params=['pa', 'incl', 'h0', 'gamma'].
         The names are checked by check_labelled_parameters.
+        Two more names, without a ring suffix, are only available with labels:
+          - 'xdo', 'ydo': offset of the disk centre from the star in au, in the disk frame (xdo along the major axis,
+            ydo along the deprojected minor axis, as in VIP). On the sky, xdo > 0 moves the centre towards position
+            angle pa-180 deg and ydo > 0 towards pa+90 deg. Without a suffix they are shared by all rings; with one
+            ('xdo_2', 'ydo_2') they apply to that ring only, like any other ring parameter, and take precedence over
+            the shared ones. Rings with neither are centred on the star (0). Default 0.
+          - 'bkg': a constant (MJy/sr) added to every science frame of the convolved model, before the
+            forward-modelled RDI. It models an additive offset of the data at the detector level (e.g. a residual
+            background, or the change of level from correct_row_offsets), and goes through the same RDI subtraction
+            as the disk, so the fitted image includes bkg minus the part of it absorbed by the reference PSFs. The
+            model in wdb (imcube_css) then includes bkg, e.g. for a later mcrdi_presets. Default 0.
+        Fit them by naming them in labels, or hold them constant in fixed, and set their priors with prior_ranges,
+        e.g. {'xdo': (-10, 10), 'ydo': (-10, 10), 'bkg': (-0.1, 0.1)}.
 
     fixed: dict or None
         With labels only: parameters held constant, with the same names, e.g. {'g2_2': -0.1}. h0 and gamma are still
@@ -729,16 +735,14 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
 
     ### extract disk parameters: by name if labels are given, otherwise by position
     if labels is not None:
-        if offsets:
-            raise ValueError("offsets=True is only for parameters without labels: name 'xdo' and 'ydo' in labels or fixed instead")
         pdict, Nrings = labelled_parameters_to_pdict(parameters, labels, h0=h0, gamma=gamma, fixed=fixed,
                                                      backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
     else:
         if fixed:
             raise ValueError('fixed needs labels: give the names of the sampled parameters with labels=...')
-        pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring,
-                                                  offsets=offsets)
-    # the disk offset, if given, is shared by all rings
+        pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+    # the disk offset without a ring suffix ('xdo', 'ydo') is shared by all rings; a ring's own 'xdo_i', 'ydo_i'
+    # take precedence (grater_nring_2hg_disk_model only uses a shared value for rings without their own)
     shared_params = list(shared_params) if shared_params is not None else []
     shared_params += [k for k in ('xdo', 'ydo') if k in pdict and k not in shared_params]
     if labels is not None:
@@ -750,6 +754,7 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
     lp = lnprior(pdict, prior_ranges=prior_ranges)
     if not np.isfinite(lp):
         return -np.inf  # Return negative infinity if any parameter is outside its prior range
+    bkg = pdict.pop('bkg', 0.) # constant background: not a disk parameter
     if ring_model == '2PowerLawsEps' and any(v <= 0 for k, v in pdict.items() if re.match(r'^eps(_\d+)?$', k)):
         return -np.inf  # the power-law smoothing exponents (eps, or eps_i) must be positive
 
@@ -796,6 +801,9 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
 
     # Convolve the model using the prepared SpaceConvolution object then set it as the CSS model in the SpaceRDI object
     wdb.set_circumstellar_model(raw_model=raw_model, raw_model_pxscale=wdb.pxscale, raw_model_center=wdb.c_star)
+    if bkg != 0:
+        # constant background in every science frame (NaN pixels stay NaN; imcube_css is a view of _imcube_css)
+        wdb._imcube_css += bkg
 
     # Run RDI on the model to get the forward-modeled result (uses winnie's cached reference matrices)
     fmrdi_reduc = wdb.run_rdi(forward_model=True, save_products=False, collapse_rolls=True, derotate=rdi_reduc.derotated, correct_distortion=rdi_reduc.distortion_corrected)
@@ -1128,8 +1136,7 @@ def correct_row_offsets(wdb, optzones=None, est_mask=None, r_core=0.5, niter=4, 
     return total
 
 
-def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1,
-                              offsets=False):
+def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=False, ring_model='2PowerLaws', ref_ring=1):
     """
     Converts the parameter vector used by lnprob_Nrings into a dictionary of disk parameters. Returns (pdict, Nrings).
 
@@ -1143,16 +1150,9 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
     the shared parameters are followed by [rmin, rmax, lin, lout, gamma_sd] and then [r_gapk, fwhm_gapk, d_gapk] for
     each gap k = 1..Ngaps (ref_ring is ignored). Returns (pdict, Ngaps).
 
-    offsets: if True, the last two parameters are the offsets of the disk centre from the star, [xdo, ydo], shared
-    by all rings (or by the disk and its gaps for 'TanhGaps'). They are in au and in the disk frame, as in VIP:
-    xdo along the major axis and ydo along the minor axis (deprojected). Without offsets, xdo = ydo = 0.
+    The disk offset (xdo, ydo) and the constant background (bkg) can only be fitted with named parameters
+    (lnprob_Nrings(labels=...), see labelled_parameters_to_pdict); here the disk is centred on the star.
     """
-    parameters = np.asarray(parameters)
-    if offsets:
-        xdo, ydo = parameters[-2:]
-        parameters = parameters[:-2]
-    else:
-        xdo = ydo = 0.
     Fi, pai, incli, g1i = parameters[0:4]
     if backscattering:
         g2i, wg1i = parameters[4:6]
@@ -1172,7 +1172,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
                              f"{', '.join(disk_keys)}, and each gap {', '.join(gap_keys)}.")
         Ngaps = int(Ngaps)
         pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-                 'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
+                 'g1': g1i, 'g2': g2i, 'wg1': wg1i}
         pdict.update(zip(disk_keys, parameters[Nshared:Nshared+len(disk_keys)]))
         j = Nshared+len(disk_keys)
         for k in range(1, Ngaps+1):
@@ -1196,7 +1196,7 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
         raise ValueError(f"ref_ring={ref_ring} but the parameters describe {Nrings} ring(s).")
 
     pdict = {'flux': Fi, 'pa': pai, 'incl': incli, 'h0': h0, 'gamma': gamma,
-             'g1': g1i, 'g2': g2i, 'wg1': wg1i, 'xdo': xdo, 'ydo': ydo}
+             'g1': g1i, 'g2': g2i, 'wg1': wg1i}
     j = Nshared
     for i in range(1, Nrings+1):
         keys = ['r0']+ring_keys if i == ref_ring else ['F', 'r0']+ring_keys
@@ -1206,6 +1206,160 @@ def nring_parameters_to_pdict(parameters, h0=0.05, gamma=2.0, backscattering=Fal
             pdict[f'F_{i}'] = 1.0
         j += len(keys)
     return pdict, Nrings
+
+
+## Radial profiles of the ring models
+
+def _ring_value(pdict, key, i, default=None):
+    """Value of parameter key for ring i: its own key_i, else the shared key, else default (as the model functions)."""
+    if f'{key}_{i}' in pdict:
+        return pdict[f'{key}_{i}']
+    if key in pdict:
+        return pdict[key]
+    if default is None:
+        raise KeyError(f'no {key}_{i} or shared {key} in the parameters')
+    return default
+
+
+def _vertical_column(r, h0, r_ref, gamma, beta):
+    """Column of the vertical profile exp(-(|z|/H)^gamma) at radius r: integral over z = 2 H Gamma(1+1/gamma), with
+    H the VIP scale height for the vertical standard deviation sigma_z = h0*r_ref*(r/r_ref)^beta (see vip_scale_height)."""
+    H = vip_scale_height(h0*r_ref*np.power(r/r_ref, beta), gamma)
+    return 2.*H*np.exp(gammaln(1.+1./gamma))
+
+
+def radial_profiles_Nrings(r, parameters, labels=None, ring_model='2PowerLaws', ref_ring=1, fixed=None, h0=0.05,
+                           gamma=2.0, backscattering=False, distance=None, flux_rmax=None, warn=True):
+    """
+    Radial profiles of a model of lnprob_Nrings: midplane volume density, surface density and (approximate) surface
+    brightness, for the total and for each ring. The parameters are given as to lnprob_Nrings: a vector read by name
+    (labels, and optionally fixed) or by position (labels=None), with the same ring_model, ref_ring, h0, gamma and
+    backscattering.
+
+    The profiles are those of a circular disk centred on the star: the disk offset (xdo, ydo), eccentricity and the
+    background (bkg) are ignored.
+
+    For each ring (or the single TanhGaps disk), with r_ref = r0 (rmin for TanhGaps):
+        rho(r):   midplane density, as in the density classes:
+                  '2PowerLaws' / '2PowerLawsEps': [2/((r/r0)^(-eps*ain) + (r/r0)^(-eps*aout))]^(1/eps) (eps = 2 for
+                  '2PowerLaws'); 'Gaussian': a Gaussian of FWHM fwhm in Sigma (or in rho if surface_density=False);
+                  'TanhGaps': tanh_gaps_profile in Sigma (or in rho if surface_density=False)
+        Sigma(r): rho(r) times the vertical column, 2*H*Gamma(1+1/gamma) with H the VIP scale height of the vertical
+                  standard deviation h0*r_ref*(r/r_ref)^beta
+        B(r):     Sigma(r)/r^2, the surface brightness of an optically thin, face-on disk with isotropic scattering
+    In the images, each ring is normalised so that its peak is 1 and then multiplied by F_i. Here each ring is
+    normalised so that the peak of its B(r) is F_i, which is the same for a face-on disk with isotropic scattering, and
+    an approximation otherwise (the image peak also depends on the inclination and the phase function). rho and Sigma of
+    each ring are scaled by the same factor, so the rings are weighted consistently in all three profiles.
+
+    Parameters
+    ----------
+    r : array
+        Radii in au.
+    parameters, labels, fixed, ring_model, ref_ring, h0, gamma, backscattering :
+        As in lnprob_Nrings.
+    distance : float or None
+        Distance in pc. If given, B is in MJy/sr: the surface brightness of the optically thin disk seen at its
+        inclination incl, i.e. the face-on profile divided by cos(incl), as a function of the deprojected radius. It
+        is scaled so that the total flux, the integral of B over the projected area of the disk (the face-on area
+        times cos(incl)), is the parameter flux (mJy); the flux does not depend on incl, but B is higher by
+        1/cos(incl). If None, B is in the same units as above (peak of ring i = F_i), without the 1/cos(incl).
+    flux_rmax : float or None
+        With distance: radius (au) out to which the flux is integrated. In lnprob_Nrings, flux is the flux of the raw
+        model image, i.e. within the (cropped) frame, so for disks with extended tails use about the half-width of
+        that frame (e.g. npx_crop/2 pixels, in au). None (default): integrated to infinity.
+    warn : bool
+        If True (default), warn that the surface brightness assumes isotropic scattering and a flat disk (once per
+        Python session, as usual for warnings from the same line).
+
+    Vertical structure: H(r) = h0*r_ref*(r/r_ref)^beta is the vertical standard deviation, as in the model functions,
+    so flaring other than linear is followed: beta (default 1, i.e. H = h0*r) and gamma can be shared ('beta') or per
+    ring ('beta_2'), like h0. Note that ray_sampling='wedge' in the image models needs beta = 1.
+
+    Returns
+    -------
+    dict with
+        'rho', 'sigma', 'sb': total profiles (arrays like r). rho and sigma are in arbitrary units (with the rings
+            weighted as described above), and sb in MJy/sr if distance is given.
+        'rho_rings', 'sigma_rings', 'sb_rings': the same for each ring, arrays of shape (Nrings, len(r)) (Nrings = 1
+            for TanhGaps).
+    """
+    if warn:
+        warnings.warn('radial_profiles_Nrings: the surface brightness profiles assume isotropic scattering and a flat '
+                      'disk (B ~ Sigma/(r^2 cos(incl)), without the phase function and without the smearing of the rings '
+                      'by the disk thickness in projection). The rings are weighted so that their peak brightness is F_i, '
+                      'which is exact only for a face-on disk with isotropic scattering. Use warn=False to silence this.',
+                      stacklevel=2)
+    r = np.asarray(r, dtype=float)
+    if labels is not None:
+        pdict, N = labelled_parameters_to_pdict(parameters, labels, h0=h0, gamma=gamma, fixed=fixed,
+                                                backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
+    else:
+        if fixed:
+            raise ValueError('fixed needs labels: give the names of the parameters with labels=...')
+        pdict, N = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering,
+                                             ring_model=ring_model, ref_ring=ref_ring)
+
+    def ring_shapes(rr, i):
+        """(rho, Sigma) of ring i (unnormalised) at radii rr, and its reference radius."""
+        if ring_model == 'TanhGaps':
+            r_ref = pdict['rmin']
+            prof = tanh_gaps_profile(rr, pdict['rmin'], pdict['rmax'], pdict['lin'], pdict['lout'], pdict['gamma_sd'],
+                                     gap_params_to_list(pdict))
+            surface = bool(pdict.get('surface_density', True))
+        else:
+            r_ref = _ring_value(pdict, 'r0', i)
+            if ring_model in ('2PowerLaws', '2PowerLawsEps'):
+                ain, aout = _ring_value(pdict, 'ain', i), _ring_value(pdict, 'aout', i)
+                eps = _ring_value(pdict, 'eps', i, default=2.) if ring_model == '2PowerLawsEps' else 2.
+                x = rr/r_ref
+                with np.errstate(over='ignore', divide='ignore'):
+                    prof = np.power(2./(np.power(x, -eps*ain) + np.power(x, -eps*aout)), 1./eps)
+                surface = False
+            elif ring_model == 'Gaussian':
+                fwhm = _ring_value(pdict, 'fwhm', i)
+                prof = np.exp(-0.5*((rr-r_ref)/(fwhm/(2.*np.sqrt(2.*np.log(2.)))))**2)
+                surface = bool(_ring_value(pdict, 'surface_density', i, default=True))
+            else:
+                raise ValueError(f"Unknown ring_model '{ring_model}'.")
+        col = _vertical_column(rr, _ring_value(pdict, 'h0', i), r_ref, _ring_value(pdict, 'gamma', i, default=2.),
+                               _ring_value(pdict, 'beta', i, default=1.))
+        if surface:
+            return prof/col, prof, r_ref
+        return prof, prof*col, r_ref
+
+    rings = [None] if ring_model == 'TanhGaps' else list(range(1, N+1))
+    rho_rings, sigma_rings, sb_rings, norms = [], [], [], []
+    for i in rings:
+        _, _, r_ref = ring_shapes(np.array([1.]), i)
+        # peak of B on a fine grid around the ring (independent of the r given), to normalise it to F_i
+        rfine = np.geomspace(1e-3*r_ref, 1e2*r_ref, 20001)
+        _, sig_f, _ = ring_shapes(rfine, i)
+        F_i = 1. if i is None else pdict.get(f'F_{i}', 1.)
+        k = F_i/np.nanmax(sig_f/rfine**2)
+        rho_i, sig_i, _ = ring_shapes(r, i)
+        rho_rings.append(k*rho_i)
+        sigma_rings.append(k*sig_i)
+        sb_rings.append(k*sig_i/r**2)
+        norms.append((k, r_ref))
+    rho_rings, sigma_rings, sb_rings = np.array(rho_rings), np.array(sigma_rings), np.array(sb_rings)
+
+    if distance is not None:
+        # total flux of the face-on disk, integral of B 2 pi r dr (r in rad), on a fine grid covering all the rings
+        r_refs = [r_ref for _, r_ref in norms]
+        # Seen at inclination i, ring j has B_j/cos(i_j) over a projected area cos(i_j) times the face-on one, so
+        # its flux is that of the face-on ring: the normalisation is the face-on flux, and B is then divided by cos(i).
+        rfine = np.geomspace(1e-3*min(r_refs), 1e2*max(r_refs) if flux_rmax is None else flux_rmax, 40001)
+        sb_fine = np.zeros_like(rfine)
+        for i, (k, _) in zip(rings, norms):
+            sb_fine += k*ring_shapes(rfine, i)[1]/rfine**2
+        rrad = rfine/distance*np.pi/(180.*3600.) # au -> arcsec -> rad
+        total = np.trapezoid(sb_fine*2.*np.pi*rrad, rrad)
+        cosi = np.array([np.cos(np.deg2rad(_ring_value(pdict, 'incl', i if i is not None else 0))) for i in rings])
+        sb_rings = sb_rings*(pdict['flux']*1e-9)/total/cosi[:, None] # mJy -> MJy, per sr
+
+    return dict(rho=rho_rings.sum(axis=0), sigma=sigma_rings.sum(axis=0), sb=sb_rings.sum(axis=0),
+                rho_rings=rho_rings, sigma_rings=sigma_rings, sb_rings=sb_rings)
 
 
 ## Named (labelled) parameter vectors for lnprob_Nrings
@@ -1229,6 +1383,9 @@ def labelled_parameters_to_pdict(parameters, labels, h0=0.05, gamma=2.0, fixed=N
 
     For the ring models, the reference ring's F_<ref_ring> is set to 1 and N is the number of rings; for
     ring_model='TanhGaps', N is the number of gaps.
+
+    The disk offset and the constant background (see lnprob_Nrings) are named the same way: 'bkg' without a suffix,
+    'xdo' and 'ydo' without a suffix (shared by all rings) or with one ('xdo_2', for that ring only).
     """
     if len(parameters) != len(labels):
         raise ValueError(f'{len(parameters)} parameters for {len(labels)} labels')
@@ -1269,7 +1426,7 @@ def check_labelled_parameters(pdict, Nrings, labels, fixed=None, prior_ranges=No
             problems.append(f'F_{ref_ring} is always 1 (ref_ring={ref_ring}): remove it from labels and fixed')
         if f'r0_{ref_ring}' not in pdict and 'r0' not in pdict:
             problems.append(f'ref_ring={ref_ring}, but there is no r0_{ref_ring}')
-        unused = sorted(k for k in set(names) if k != 'flux' and not k.split('_')[-1].isdigit()
+        unused = sorted(k for k in set(names) if k not in ('flux', 'bkg') and not k.split('_')[-1].isdigit()
                         and k not in (shared_params or []))
         if unused:
             problems.append(f'not in shared_params and without a ring suffix (they would be ignored): {unused}')
