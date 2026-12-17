@@ -1568,6 +1568,11 @@ def obj_fn(p, rdi_reduc, wdb, roi, distance, err_weighting=False, err_map=None, 
         With ring_model='2PowerLawsEps', p can also contain eps_i (e.g. p.add('eps_1', 2., min=0.5, max=20.)), the
         smoothing exponent of the two power laws of ring i (must be > 0, see grater_2hg_disk_model). A ring without
         eps_i uses eps = 2, i.e. the GRaTer model.
+        Disk offset and background, as in lnprob_Nrings: 'xdo', 'ydo' (au, disk frame) without a suffix are shared by
+        all rings if they are in shared_params ('xdo_i', 'ydo_i' for ring i only); 'bkg' (MJy/sr) is a constant added
+        to every science frame of the convolved model, which then goes through the same forward-modelled RDI. With
+        the least-squares rescaling (lsq_sfac, no 'flux' in p) the background is rescaled with the disk, so the
+        constant in the model is sfac*bkg.
 
     ring_model: str
         Radial profile of each ring: '2PowerLaws', '2PowerLawsEps' or 'Gaussian'. See grater_nring_2hg_disk_model.
@@ -1647,6 +1652,7 @@ def obj_fn(p, rdi_reduc, wdb, roi, distance, err_weighting=False, err_map=None, 
     flux = pdict.pop('flux', None)
     if flux is not None:
         lsq_sfac = False
+    bkg = pdict.pop('bkg', 0.) # constant background (MJy/sr): not a disk parameter
 
     # If the data is derotated, compare against the single north-up combined image (.im);
     # otherwise cycle through every roll simultaneously in its native detector-frame orientation (.rolls).
@@ -1686,6 +1692,9 @@ def obj_fn(p, rdi_reduc, wdb, roi, distance, err_weighting=False, err_map=None, 
 
     # Convolve the model using the prepared SpaceConvolution object then set it as the CSS model in the SpaceRDI object
     wdb.set_circumstellar_model(raw_model=raw_model, raw_model_pxscale=wdb.pxscale, raw_model_center=wdb.c_star)
+    if bkg != 0:
+        # constant background in every science frame (NaN pixels stay NaN; imcube_css is a view of _imcube_css)
+        wdb._imcube_css += bkg
 
 
     # Run RDI on the model to get the forward-modeled result
@@ -1751,7 +1760,7 @@ def obj_fn(p, rdi_reduc, wdb, roi, distance, err_weighting=False, err_map=None, 
         
     if store_samples: # Append each set of paramaters and the corresponding chisq to a list
         chisq = np.nansum(res**2)
-        sample = list(p.valuesdict().values()) # all parameters, including 'flux' (popped from pdict above)
+        sample = list(p.valuesdict().values()) # all parameters, including 'flux' and 'bkg' (popped from pdict above)
         sample.append(chisq)
         samples.append(sample)
         
