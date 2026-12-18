@@ -300,26 +300,20 @@ def radial_profile_wedge(image, image_pb=None, x0=0., y0=0., PA=0., inc=0., rmax
     
     ##### Calculate averaged profile
     
-    Irs1=np.zeros((Nr,Nphi))
-    Irs2=np.zeros((Nr,Nphi)) # pb
-    for i_r in range(Nr):
-        ai=rs[i_r]
-        for i_p in range(Nphi):
+    # Points on the ellipse scale linearly with the semi-major axis, so compute them once for a=1 (one call per angle
+    # phi, in the plane of the sky) and then for all radii at once: Irs1[i_r, i_p] is the image at radius rs[i_r] and
+    # angle phis_rad[i_p] (same pixels as a loop over ellipse(x0, y0, phi, chi, a, PA_rad), ~100x faster)
+    u_ell = np.array([ellipse(0., 0., phi1, chi, 1.0, PA_rad) for phi1 in phis_rad]) # (Nphi, 2)
+    XS1 = x0 + rs[:, None]*u_ell[None, :, 0]
+    YS1 = y0 + rs[:, None]*u_ell[None, :, 1]
 
-            phi1=phis_rad[i_p]  # in the plane of the sky
-            XS1,YS1=ellipse(x0,y0,phi1,chi,ai, PA_rad)
-
-            
-            # nearest pixel (RA increases towards lower column index)
-            ip1 = int(np.round(xc_pix - XS1/ps_arcsec))
-            jp1 = int(np.round(yc_pix + YS1/ps_arcsec))
-
-            if 0 <= ip1 < Nx_im and 0 <= jp1 < Ny_im:
-                Irs1[i_r,i_p] = image[jp1,ip1]
-                Irs2[i_r,i_p] = image_pb[jp1,ip1]
-            else: # outside the image
-                Irs1[i_r,i_p] = np.nan
-                Irs2[i_r,i_p] = np.nan
+    # nearest pixel (RA increases towards lower column index)
+    ip1 = np.round(xc_pix - XS1/ps_arcsec).astype(int)
+    jp1 = np.round(yc_pix + YS1/ps_arcsec).astype(int)
+    inside = (ip1 >= 0) & (ip1 < Nx_im) & (jp1 >= 0) & (jp1 < Ny_im)
+    ip1, jp1 = np.clip(ip1, 0, Nx_im-1), np.clip(jp1, 0, Ny_im-1)
+    Irs1 = np.where(inside, image[jp1, ip1], np.nan).astype(float)    # NaN outside the image
+    Irs2 = np.where(inside, image_pb[jp1, ip1], np.nan).astype(float) # pb
 
     Ir1=np.nanmean(Irs1, axis=1) # mean intensity in Jy/beam
     # fraction of valid (non-NaN) samples at each radius
